@@ -8,15 +8,17 @@ cd /opt/axiom-firmware
 # configure pacman & do sysupdate
 sed -i 's/^CheckSpace/#CheckSpace/g' /etc/pacman.conf
 sed -i 's/#IgnorePkg   =/IgnorePkg = linux linux-*/' /etc/pacman.conf
+# use fixed mirror, because the alarm loadbalancing and some mirrors are broken
+echo 'Server = http://de3.mirror.archlinuxarm.org/$arch/$repo' > /etc/pacman.d/mirrorlist
 pacman-key --init
 pacman-key --populate archlinuxarm
-pacman --noconfirm --needed -Syu
-pacman --noconfirm -R linux-zedboard || true
+pacman --noprogressbar --noconfirm --needed -Syu
+pacman --noprogressbar --noconfirm -R linux-zedboard || true
 
 # install dependencies
-pacman --noconfirm --needed -S $(grep -vE "^\s*#" makefiles/in_chroot/requirements_pacman.txt | tr "\n" " ")
+pacman --noprogressbar --noconfirm --needed -S $(grep -vE "^\s*#" makefiles/in_chroot/requirements_pacman.txt | tr "\n" " ")
 pip install wheel
-pip install -r makefiles/in_chroot/requirements_pip.txt
+pip install --progress-bar off -r makefiles/in_chroot/requirements_pip.txt
 
 # setup users
 if ! grep "dont log in as root" /root/.profile; then
@@ -32,12 +34,17 @@ if ! [ -d /home/$USERNAME ]; then
 fi
 
 # add empty ~/.ssh/authorized_keys (see #80)
-SSH_AUTHORIZED_KEYS=/home/$USERNAME/.ssh/authorized_keys
-mkdir -p -m 700 $(dirname $SSH_AUTHORIZED_KEYS)
-chown $USERNAME:users $(dirname $SSH_AUTHORIZED_KEYS)
-touch $SSH_AUTHORIZED_KEYS
-chown $USERNAME:users $SSH_AUTHORIZED_KEYS
-chmod 600 $SSH_AUTHORIZED_KEYS
+function add_authorized_keys_file() {
+    SSH_AUTHORIZED_KEYS=/home/$1/.ssh/authorized_keys
+    mkdir -p -m 700 $(dirname $SSH_AUTHORIZED_KEYS)
+    chown $1:users $(dirname $SSH_AUTHORIZED_KEYS)
+    touch $SSH_AUTHORIZED_KEYS
+    chown $1:users $SSH_AUTHORIZED_KEYS
+    chmod 600 $SSH_AUTHORIZED_KEYS
+}
+
+add_authorized_keys_file $USERNAME
+add_authorized_keys_file "root"
 
 # remove default arch linux arm user
 userdel -r -f alarm || true
@@ -55,39 +62,44 @@ function cdmake () {
 mkdir -p /usr/axiom/bin/
 for dir in $(ls -d software/sensor_tools/*/); do cdmake "$dir"; done
 for dir in $(ls -d software/processing_tools/*/); do cdmake "$dir"; done
+cdmake software/memtool
 
 mkdir -p /usr/axiom/script/
-for script in software/scripts/*.sh; do ln -sf $(pwd)/$script /usr/axiom/script/axiom-$(basename $script | sed "s/_/-/g"); chmod a+x $(pwd)/$script; done
-for script in software/scripts/*.py; do ln -sf $(pwd)/$script /usr/axiom/script/axiom-$(basename $script | sed "s/_/-/g"); chmod a+x $(pwd)/$script; done
+for script in $(cat <(ls software/scripts) software/scripts/bringup_scripts.list | sort | uniq -u | grep -E  '\.sh$|\.py$'); do ln -sf $(pwd)/software/scripts/$script /usr/axiom/script/$script; chmod a+x $(pwd)/software/scripts/$script; done
 
 mkdir -p /usr/axiom/bringup-script/
-for script in software/bringup-scripts/*.sh; do ln -sf $(pwd)/$script /usr/axiom/bringup-script/axiom-$(basename $script | sed "s/_/-/g"); chmod a+x $(pwd)/$script; done
-for script in software/bringup-scripts/*.py; do ln -sf $(pwd)/$script /usr/axiom/bringup-script/axiom-$(basename $script | sed "s/_/-/g"); chmod a+x $(pwd)/$script; done
+for script in $(cat software/scripts/bringup_scripts.list); do ln -sf $(pwd)/software/scripts/$script /usr/axiom/bringup-script/$script; chmod a+x $(pwd)/software/scripts/$script; done
 
 # TODO: find a better solution for this
 echo 'PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/axiom/bin:/usr/axiom/script' >> /etc/environment
+echo 'PYTHONPATH=/opt/axiom-firmware/software/scripts' >> /etc/environment
+echo 'BASH_ENV=/etc/profile.d/apertus.sh' >> /etc/environment
 
-# build and install the control daemon
-(cd software/axiom-control-daemon/
-    [ -d build ] || mkdir -p build
-    cd build
-	cmake --version
-	gcc --version
-	cc --version
-	c++ --version
-	command -v g++
-	command -v c++
-	find ..
-	echo $PATH
-    cmake -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ ..
-    ninja
-    ./install_daemon.sh
-)
+
+# install nctrl (the central control-daemon)
+mkdir -p /axiom-api/
+if [ -f /etc/axiom-yml ]; then
+    unlink /etc/axiom-yml
+fi
+if [[ $DEVICE == 'micro' ]]; then
+    ln -s /opt/axiom-firmware/software/nctrl/camera_descriptions/micro_r2/micro_r2.yml /etc/axiom-yml
+else
+    ln -s /opt/axiom-firmware/software/nctrl/camera_descriptions/beta/beta.yml /etc/axiom-yml
+fi
+cp software/configs/nctrl.service /etc/systemd/system/
+systemctl enable nctrl
+
+# install the webui
+(cd software/webui; yarn install --production)
+unlink software/webui/nctrl_mountpoint
+ln -s /axiom-api/ software/webui/nctrl_mountpoint
+cp software/configs/webui.service /etc/systemd/system/
+systemctl enable webui
+
 
 # configure lighttpd
 cp -f software/configs/lighttpd.conf /etc/lighttpd/lighttpd.conf
 systemctl enable lighttpd
-cp -rf software/http/AXIOM-WebRemote/* /srv/http/
 
 # configure NetworkManager
 cp -f software/configs/Hotspot.nmconnection /etc/NetworkManager/system-connections/
@@ -97,35 +109,39 @@ chmod 700 /etc/NetworkManager/dispatcher.d/iptables.sh
 cp -f software/configs/dnsmasq-shared-hosts.conf /etc/NetworkManager/dnsmasq-shared.d/hosts.conf
 systemctl enable NetworkManager
 
-# TODO: build the misc tools from: https://github.com/apertus-open-source-cinema/misc-tools-utilities/tree/master/raw2dng
+# build raw2dng
 cdmake software/misc-tools-utilities/raw2dng
 
-# download prebuilt fpga binaries & select the default binary
-# also convert the bitstreams to the format expected by the linux kernel 
+# copy prebuilt fpga binaries & select the default binary
+# also convert the bitstreams to the format expected by the linux kernel
 mkdir -p /opt/bitstreams/
-BITSTREAMS="BETA/cmv_hdmi3_dual_60.bit BETA/cmv_hdmi3_dual_30.bit BETA/ICSP/icsp.bit check_pin10.bit check_pin20.bit"
-for bit in $BITSTREAMS; do
+for bit in peripherals/bitstreams/*.bit; do
     NAME=$(basename $bit)
-    (cd /opt/bitstreams && wget http://vserver.13thfloor.at/Stuff/AXIOM/$bit -O $NAME)
+    ln -sf $(pwd)/$bit /opt/bitstreams
     ./makefiles/in_chroot/to_raw_bitstream.py -f /opt/bitstreams/$NAME /opt/bitstreams/"$(basename ${NAME%.bit}).bin"
     ln -sf /opt/bitstreams/"${NAME%.bit}.bin" /lib/firmware
 done
-ln -sf /opt/bitstreams/cmv_hdmi3_dual_60.bin /lib/firmware/axiom-fpga-main.bin
 
-cp software/scripts/axiom-start.service /etc/systemd/system/
 if [[ $DEVICE == 'micro' ]]; then
-    systemctl disable axiom
+  ln -sf /opt/bitstreams/micro_main.bin /lib/firmware/axiom_fpga_main.bin
 else
-    # TODO(robin): disable for now, as it hangs the camera	
-    # systemctl enable axiom-start
-    true
+  ln -sf /opt/bitstreams/cmv_hdmi3_dual_60.bin /lib/firmware/axiom_fpga_main.bin
+fi
+
+cp software/scripts/axiom_start.service /etc/systemd/system/
+if [[ $DEVICE == 'micro' ]]; then
+    systemctl disable axiom_start
+else
+    systemctl enable axiom_start
 fi
 
 echo "i2c-dev" > /etc/modules-load.d/i2c-dev.conf
 echo "ledtrig-heartbeat" > /etc/modules-load.d/ledtrig.conf
 
-# configure bash
+# configure bash & vim
+cp software/configs/apertus.sh /etc/profile.d/apertus.sh
 cp software/configs/bashrc /etc/bash.bashrc
+cp software/configs/vimrc /etc/vimrc
 
 # install overlay, if any is found
 if [ -d overlay ]; then
